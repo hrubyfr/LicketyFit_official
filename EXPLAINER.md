@@ -452,6 +452,153 @@ Entry point: `fit_one_event_by_index` ([WCSim L22198](scripts/batch_fit_driver.p
 once as a straight-line fit if the MCS stage raises `_CosmicMCSContinuationFailure`
 (status `failed_straight_fallback`).
 
+Additional description produced by a different agent:
+  ### 10.1 Fitted model and coordinates
+
+  In the WCSim cosmic branch, `fit_event` fits one **straight, finite-range charged-particle track**
+  with the configured `FIT_PARTICLE` hypothesis and the full optical/PMT response selected for the
+  run. Its `TrackObjective` is built by `make_objective` in
+  [scripts/batch_fit_driver.py](scripts/batch_fit_driver.py#L11805): it predicts per-PMT charge and,
+  when requested, first-arrival time, then evaluates the selected `charge_only`, `timing_only`, or
+  `charge_time` likelihood. The normal fit uses the exact configured Emitter physics; simplified
+  charge shapes and direct-light timing scores below are only navigation aids.
+
+  The straight-track optimizer coordinates are `x0,y0,z0`, two tangent-chart direction coordinates
+  (`dir_u,dir_v`), `length`, and event time `t0`, subject to user-fixed parameters. Here `length` is
+  the **full CSDA range to Cherenkov threshold**, not necessarily the length that emits light inside
+  the detector. Geometry clipping produces the visible in-water segment and separates four physical
+  cases: contained, exiting, entering and stopping, and through-going. Two discrete start hypotheses
+  are compared:
+
+  * `internal_start`: the start point is fitted inside the active volume; longitudinal position is
+    free.
+  * `boundary_entry`: the oriented line is anchored to the upstream active-water boundary; the
+    optimizer does not move the reference longitudinally along that line.
+
+  these are track/topology hypotheses, not truth labels. `fit_event` does not use WCSim truth to
+  choose a seed, optimize the track, or arbitrate the hypotheses. The function contains an early
+  `USE_FERMI_EYGES` dispatch to `_fit_event_staged`, but valid cosmic-mode setup rejects that legacy
+  primary-MCS setting before event fitting; it is not a supported public cosmic path. The stages
+  below describe the validated cosmic configuration.
+
+  ### 10.2 Stage A: seed-bank screening
+
+  `PROXY_LIBRARY.score(obs_pes)` scores the immutable seed bank against observed charge. Candidate
+  selection is done separately for `internal_start` and `boundary_entry`, with baseline seeds and
+  range-stratified guards retained so one proxy minimum cannot erase the competing topology or a
+  different range basin. This quantized charge-shape score is **not** the reported fit likelihood.
+
+  For eligible timing fits, optional event-specific navigators can add candidates:
+
+  * The causal first-arrival guard proposes oriented lines from direct Cherenkov arrival-time
+    consistency, refines the best lines, and screens finite-segment/range variants with a cheap
+    direct-primary charge proxy. It is skipped for `charge_only`, insufficient timed hits, a fixed
+    direction, or when a configured WCTE beam-dominance certificate applies.
+  * Point multilateration fits a point-source timing model only to nominate track lines or restrict
+    the immutable bank (`COSMIC_MULTILATERATION_SEED_MODE`). Its point estimate is not a track fit.
+    `additive`, `primary`, `hybrid`, and `guided` alter how these navigation candidates participate;
+    if required topology coverage or exact closure fails, the established full seed bank is restored.
+
+  Neither navigator's approximate score replaces the production likelihood. Their per-event status,
+  failures, selected seeds, and fallback decisions are recorded in the returned diagnostics.
+
+  ### 10.3 Stage B: exact candidate closure
+
+  Each selected seed is converted to the seed-centred direction chart and user-fixed values are
+  applied. Depending on seed family and geometry, a short broad proxy optimization may move the
+  candidate; the causal seeds and the configured WCTE internal-start beam/guard family can skip that
+  step. Unless `PROXY_OPTIMIZE_LENGTH` is enabled, the broad proxy keeps the candidate range fixed.
+
+  The driver then evaluates the **exact** objective with `proxy=False`. In cosmic fits whose requested
+  mode includes timing, candidates are first compared with exact charge-only evaluations, then a
+  compact selection from each start hypothesis is closed with the requested exact likelihood. The
+  selection retains baseline, range-diverse, causal, and multilateration origins as applicable. When
+  `t0` is free, the exact candidate closure uses the prediction-seeded `t0` profile unless the more
+  detailed `JOINT_PROFILE_T0` path is requested. Thus timing guides and charge-only screens narrow the
+  search, but the selected basins are judged by the configured exact charge/time model.
+
+  ### 10.4 Stage C: exact optimization and topology tournament
+
+  `track_aligned_block_optimize` minimizes the exact objective using track-aligned block-coordinate
+  quadratic steps, not Minuit. Each selected basin receives a bounded exact probe; the strongest
+  candidate is continued to the scheduled sweep budget, with close or strongly descending
+  challengers continued as well. If the leading probe is internal-start in hybrid navigation, an
+  additional boundary-entry candidate is probed to keep the comparison fair. A tie can cause the
+  runner-up to receive the same scheduled optimization and finalization. A limited same-topology
+  escape is attempted only when an unprobed candidate's exact start score already beats the selected
+  final score.
+
+  The topology comparison uses
+  `exact NLL + topology penalty`. By default, `internal_start` pays $\\tfrac12\\ln n_{eff}$, where
+  $n_{eff}$ counts PMTs with charge or finite time; this is the BIC/2 penalty for its extra free
+  longitudinal-start coordinate. The boundary-entry hypothesis has no such term. The penalty affects
+  model selection, not the underlying optical likelihood. Probe counts, continuation decisions,
+  per-basin NLLs, and the selected hypothesis are available in `basin_arbitration`.
+
+  ### 10.5 Stage D: range closure and local challengers
+
+  The range coordinate changes the stopping/exiting topology at the fitted line's distance to the
+  water boundary. When enabled (the branch defaults enable range profiling and closure on both start
+  hypotheses), the driver gives each available start hypothesis a finalist and compares stop- and
+  exit-side range anchors at fixed line geometry. Anchors come from the boundary distance, candidate
+  ranges, seed lengths, and configured kinetic-energy anchors. Charge can screen anchors; selected
+  anchors are then evaluated with the exact requested likelihood and `t0` profiling. A bounded
+  range challenge is fully re-optimized only when the profile identifies a sufficiently separated
+  improvement. The post-selection profile also reports whether an exiting range is open or weakly
+  constrained at the table's high-range limit. Environment overrides can disable or alter these
+  steps.
+
+  After topology/range selection, a small tangent-direction fan can test nearby line directions. It
+  keeps a proposal only if the exact likelihood improves and a bounded exact continuation preserves
+  that gain. An optional early-time causal polish is similarly limited to a boundary-entry winner and
+  is disabled by default. Both are navigation/refinement procedures; neither changes the likelihood.
+
+  ### 10.6 Stage E: optional mPMT-boundary model
+
+  After the straight-track winner, `_run_mpmt_boundary_challenge` can test explicit mPMT entry/exit
+  subclasses when localized positive charge residuals nominate a boundary module. The additional
+  local hardware-light contributions are profiled as non-negative amplitudes and compete against the
+  water-only fit with penalties for the extra hypothesis. A failure in this optional challenge keeps
+  the ordinary water-only fit. When accepted, the interface kind/slot is recorded and crossed-module
+  times can be masked for the subsequent timing/MCS stage. This is a separate discrete detector
+  response hypothesis, not a change to the particle-track parameterization.
+
+  ### 10.7 Stage F: optional MCS continuation and returned result
+
+  The selected straight basin is retained as `straight_fit_values` and `straight_fit_fval`. The
+  configured cosmic MCS continuation may then replace the final estimate: coherent Fermi-Eyges fits a
+  curved path with physical path/range priors and, for charge-plus-time, a joint path/range/`t0`
+  continuation; joint-$K_0$/range mode reports posterior energy and range summaries; linear FE uses
+  its charge-process update followed by conditional timing. These are mutually selected physics
+  paths, not additional seed scores. If an MCS continuation fails, the event wrapper retries/retains
+  the straight fit and records the fallback status.
+
+  The returned per-event dictionary is assembled in `fit_event` itself. Its key interpretation is:
+
+  * `values` and `errors` describe the accepted final estimator, while `straight_fit_values` and
+    `straight_fit_errors` preserve the pre-continuation baseline. In cosmic output, `length` is the
+    visible in-water length and `full_range` is the fitted range to threshold. Deterministic models
+    convert that range to `range_equivalent_ke_mev`; a joint-$K_0$ model reports its separately
+    inferred `initial_kinetic_energy_mev` and posterior uncertainty.
+  * `fval_definition` states what `fval` measures. Without MCS it is the objective at the accepted
+    straight-track point, or at an accepted mPMT subclass if that optional model wins. With an MCS
+    continuation it can instead be a coherent posterior/selection score or the exact data NLL at a
+    posterior/MAP state. Priors and data NLL are separate for some outputs, so `fval` should not be
+    compared across estimator modes without consulting this field.
+  * `topology_model_score` includes the discrete topology penalty (and, if selected, the hardware
+    model score); it is not necessarily equal to `fval`. `chosen_seed`, `chosen_track_start_hypothesis`,
+    `chosen_track_topology`, `basin_arbitration`, and the navigation diagnostics explain how the
+    result was reached. Detailed candidate histories depend on `SAVE_DETAILED_EVENT_RESULTS`.
+
+  The final coordinate materialization clips the fitted line to active water and records the entry,
+  exit, visible length, full range, topology, and boundary metadata. The removed longitudinal reporting
+  gauge does not translate the fitted coordinates.
+  [L3359](scripts/batch_fit_driver.py#L3359)). If truth lookup fails for an event, it is skipped
+  with reason `not_throughgoing:<status>`.
+* PMT ids are mapped from WCSim tube numbers to `100*slot + position`
+  (`PMT_ID_MODE`, `PMT_ID_OFFSET`, [tables/wcsim_wcte_mapping.txt](tables/wcsim_wcte_mapping.txt)).
+
+
 ### 10.1 Stage A: proxy ranking
 
 `PROXY_LIBRARY.score(obs_pes)` ranks the whole seed bank by charge shape only. Candidates are

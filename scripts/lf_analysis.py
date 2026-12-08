@@ -4,6 +4,7 @@ import glob
 import os
 import pickle
 import pprint
+import sys
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -30,6 +31,22 @@ PAIRS = {
 
 # fitted column -> key inside the per-event "errors" dicts
 ERROR_KEYS = {"x": "x0", "y": "y0", "z": "z0", "cx": "cx", "cy": "cy", "cz": "cz"}
+
+# Preprocessed WCSim truth (EntryExit tree, positions in WCSim cm).
+TRUTH_TREE_NAME = "EntryExit"
+WCSIM_CM_TO_MM = 10.0
+# WCSim -> fit frame y shift: 0.5 * (prism y_min + y_max) for the WCTE prism
+# (same convention as LicketyFit/wcsim_truth.py: x_fit = 10*x_wcsim_cm + offset).
+DEFAULT_WCTE_Y_OFFSET_MM = 424.763
+
+# label -> (fitted key, truth column) for the EntryExit truth
+ENTRY_PAIRS = {f"{a} [mm]": (a, f"entry_{a}_mm") for a in "xyz"}
+EXIT_PAIRS = {f"{a} [mm]": (f"boundary_exit_{a}", f"exit_{a}_mm") for a in "xyz"}
+ENTRY_DIR_PAIRS = {f"c{a}": (f"c{a}", f"entry_dir_{a}") for a in "xyz"}
+# Reco KE at the fitted start vertex vs truth KE at the prism entry face.
+ENERGY_PAIRS = {"KE [MeV]": ("initial_kinetic_energy_mev", "entry_ke_MeV")}
+# Reco visible track length vs truth primary path length inside the prism.
+LENGTH_PAIRS = {"length [mm]": ("length", "track_length_inside_mm")}
 
 
 # ---------------------------------------------------------------------- I/O
@@ -129,31 +146,36 @@ def _fit_axis(axis, values, label, xlabel, window=None, bins=40, hist_range=None
     axis.set_ylabel("Events")
 
 
-def plot_residual_grid(residuals, xlabel="Fitted - truth", ncols=3, window=None,
-                       bins=40, hist_range=None, log=False):
-    """Histogram + Gaussian fit for each {label: residual array}."""
+def plot_residual_grid(residuals, xlabel="fitted - truth", ncols=3, window=None,
+                       bins=40, hist_range=None, log=False, suptitle=None):
+    """Histogram + Gaussian fit for each {label: residual array}; xlabel may be a {label: str} dict."""
     nrows = -(-len(residuals) // ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.7 * ncols, 4 * nrows), squeeze=False)
     for axis, (label, values) in zip(axes.flat, residuals.items()):
         values = np.asarray(values, dtype=float)
         values = values[np.isfinite(values)]
-        _fit_axis(axis, values, label, xlabel, window, bins, hist_range, log)
+        axis_xlabel = xlabel.get(label, label) if isinstance(xlabel, dict) else xlabel
+        _fit_axis(axis, values, label, axis_xlabel, window, bins, hist_range, log)
     for axis in list(axes.flat)[len(residuals):]:
         axis.set_visible(False)
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=22, fontweight="bold")
     fig.tight_layout()
     return fig, axes
 
 
-def plot_distributions(columns, bins=50, log=True):
-    """Plain histograms for each {label: array}."""
+def plot_distributions(columns, bins=50, log=True, xlabels=None, suptitle=None):
+    """Plain histograms for each {label: array}; xlabels is an optional {label: str}."""
     fig, axes = plt.subplots(1, len(columns), figsize=(5 * len(columns), 4), squeeze=False)
     for axis, (label, values) in zip(axes[0], columns.items()):
         values = np.asarray(values, dtype=float)
         axis.hist(values[np.isfinite(values)], bins=bins)
         if log:
             axis.set_yscale("log")
-        axis.set_xlabel(label)
-        axis.set_ylabel("counts")
+        axis.set_xlabel((xlabels or {}).get(label, label))
+        axis.set_ylabel("Events")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=22, fontweight="bold")
     fig.tight_layout()
     return fig, axes[0]
 
@@ -195,13 +217,90 @@ def plot_truth_vs_reco_2d(truth, reco, label, truth_name="MC truth", bins=60, zo
     return fig, axis
 
 
+def plot_hist2d(x, y, xlabel, ylabel, title, bins=60, xy_range=None):
+    """Generic 2D histogram (no diagonal); xy_range is [[xmin, xmax], [ymin, ymax]]."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    valid = np.isfinite(x) & np.isfinite(y)
+    x, y = x[valid], y[valid]
+
+    fig, axis = plt.subplots(figsize=(7, 6))
+    hist = axis.hist2d(x, y, bins=bins, range=xy_range, cmap="viridis")
+    fig.colorbar(hist[3], ax=axis, label="Events")
+    axis.text(
+        0.03, 0.97, f"r = {np.corrcoef(x, y)[0, 1]:.4f}",
+        transform=axis.transAxes, va="top",
+        bbox={"boxstyle": "round", "facecolor": "white", "alpha": 0.8},
+    )
+    axis.set_xlabel(xlabel)
+    axis.set_ylabel(ylabel)
+    axis.set_title(f"{title} (N={x.size})")
+    fig.tight_layout()
+    return fig, axis
+
+
 # --------------------------------------------------------------- simulation
-def simulation_residuals(data, pairs=PAIRS) -> dict:
-    """{label: fitted - truth} for the active-water-entry truth columns."""
+def simulation_residuals(fit, truth, pairs) -> dict:
+    """{label: fitted - truth}; fit is the output dict, truth a row-matched DataFrame.
+
+    Raises KeyError if a fitted key or truth column is missing.
+    """
     return {
-        label: as_float(data, fit_key) - as_float(data, truth_key)
+        label: as_float(fit, fit_key) - np.asarray(truth[truth_key], dtype=float)
         for label, (fit_key, truth_key) in pairs.items()
     }
+
+
+def wcsim_to_fit_offset_mm(data, override=None):
+    """Offset [mm] added to 10*WCSim cm positions to reach the fit frame."""
+    if override is not None:
+        offset = np.asarray(override, dtype=float)
+        if offset.shape != (3,) or not np.all(np.isfinite(offset)):
+            raise ValueError("offset override must be three finite numbers")
+        return offset
+    prism = data.get("metadata", {}).get("geometry_constraints", {}).get("prism") or {}
+    y_min, y_max = prism.get("y_min_mm"), prism.get("y_max_mm")
+    if y_min is not None and y_max is not None:
+        return np.array([0.0, 0.5 * (float(y_min) + float(y_max)), 0.0])
+    print(f"Warning: no prism bounds in metadata; using y offset {DEFAULT_WCTE_Y_OFFSET_MM} mm")
+    return np.array([0.0, DEFAULT_WCTE_Y_OFFSET_MM, 0.0])
+
+
+def load_entry_exit_truth(root_file, offset_mm, tree_name=TRUTH_TREE_NAME):
+    """EntryExit truth as a DataFrame indexed by evt, positions in fit-frame mm."""
+    import uproot
+
+    with uproot.open(root_file) as f:
+        df = f[tree_name].arrays(library="pd")
+
+    for point, flag in (("entry", "has_entry"), ("exit", "has_exit")):
+        valid = df[flag].astype(bool).to_numpy() if flag in df else np.ones(len(df), bool)
+        for i, axis in enumerate("xyz"):
+            mm = df[f"{point}_{axis}_cm"].to_numpy(dtype=float) * WCSIM_CM_TO_MM + offset_mm[i]
+            mm[~valid] = np.nan
+            df[f"{point}_{axis}_mm"] = mm
+        # Mask the other per-point quantities too (e.g. exit_cos_theta = -2 sentinel).
+        for column in [c for c in df.columns if c.startswith(f"{point}_")
+                       and ("_dir_" in c or c.endswith(("_ke_MeV", "_cos_theta")))]:
+            df[column] = df[column].astype(float).where(valid)
+
+    if "track_length_inside_cm" in df:
+        df["track_length_inside_mm"] = df["track_length_inside_cm"].astype(float) * WCSIM_CM_TO_MM
+
+    duplicated = df["evt"].duplicated(keep="first")
+    if duplicated.any():
+        print(f"Warning: {int(duplicated.sum())} duplicate evt values in truth; keeping the first")
+        df = df[~duplicated]
+    return df.set_index("evt")
+
+
+def match_truth(data, truth_df, index_key="source_event_index"):
+    """One truth row per output row (NaN where the event is absent from the truth)."""
+    index = np.asarray(data[index_key], dtype=int)
+    matched = truth_df.reindex(index)
+    n_missing = int((~np.isin(index, truth_df.index.to_numpy())).sum())
+    print(f"Truth matched for {len(index) - n_missing}/{len(index)} rows ({n_missing} unmatched)")
+    return matched.reset_index(drop=True)
 
 
 def normalized_simulation_residuals(data, pairs=PAIRS, error_keys=ERROR_KEYS):
@@ -314,6 +413,17 @@ def data_residuals(df, t5_x, t5_y, z_mm=T5_Z_MM):
         "z [mm]": z_mm - df["z"].to_numpy(),
     }
 
+# --------------------------------------------------------------------- utilities
+
+# argument parser -- no arguments uses default settings, argument -i specifies the input file, argument -d specifies the output dictionary file
+def parse_arguments():
+    import argparse as arg
+    Parser = arg.ArgumentParser()
+    Parser.add_argument("-i", "--input", help="Input file", required=False)
+    Parser.add_argument("-d", "--dict", help="Output dictionary file", required=False)
+    args = Parser.parse_args()
+
+    return args.input, args.dict
 
 # --------------------------------------------------------------------- main -- dump output format
 def main():

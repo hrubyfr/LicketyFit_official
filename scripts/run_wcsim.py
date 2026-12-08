@@ -277,10 +277,10 @@ GEOMETRY_FILE = ""
 # --- 4. Optional per-step WCSim truth diagnostics ----------------------------
 
 # Truth is diagnostic only and never enters the likelihood.
-USE_TRUTH_ROOT = True
-TRUTH_ROOT_FILE = "/eos/home-f/fhruby/MC_Production/out/wcsim_wCDS_mu-_RealisticBeam_680MeV_0cm_Esigma10MeV_Bsigma2cm__PrimaryTruth_merged.root"  # Required when USE_TRUTH_ROOT or USE_THROUGHGOING is True.
+USE_TRUTH_ROOT = False
+TRUTH_ROOT_FILE = "/eos/home-f/fhruby/MC_Production/out/wcsim_mu-_RealisticBeam_680MeV_0cm_Esigma10MeV_Bsigma2cm__PrimaryTruth_merged.root"  # Required when USE_TRUTH_ROOT or USE_THROUGHGOING is True.
 # Fit only events whose primary exits the active water; others get a skipped placeholder row.
-USE_THROUGHGOING = True
+USE_THROUGHGOING = False
 TRUTH_TREE = "AllSecondaries"
 TRUTH_EVENT_ID_OFFSET = 0
 
